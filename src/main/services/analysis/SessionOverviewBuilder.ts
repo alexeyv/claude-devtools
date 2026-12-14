@@ -43,6 +43,8 @@ export function buildSessionOverview(
   for (const message of messages) {
     const time = message.timestamp.getTime();
     if (!isNaN(time)) timestamps.push(time);
+    const completed = message.completedAt?.getTime();
+    if (completed !== undefined && !isNaN(completed)) timestamps.push(completed);
 
     cwd ??= message.cwd;
     gitBranch ??= message.gitBranch;

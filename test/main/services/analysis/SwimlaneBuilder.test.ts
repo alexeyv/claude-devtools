@@ -1609,4 +1609,148 @@ describe('buildSwimlane', () => {
       endTime: at(4),
     });
   });
+
+  it('honors explicit message completedAt and ToolResult startedAt/completedAt spans', () => {
+    const call: ToolCall = {
+      id: 'tool-explicit',
+      name: 'exec_command',
+      platform: 'codex',
+      input: {},
+      isTask: false,
+    };
+    const model = buildSwimlane(
+      [],
+      [],
+      [
+        message('u1', 0, { type: 'user', content: 'run it' }),
+        message('a1', 0, {
+          parentUuid: 'u1',
+          requestId: 'req-span',
+          completedAt: at(10),
+          toolCalls: [call],
+          usage: { input_tokens: 1000, output_tokens: 200 },
+        }),
+        message('r1', 12, {
+          type: 'user',
+          isMeta: true,
+          parentUuid: 'a1',
+          sourceToolUseID: call.id,
+          toolResults: [
+            {
+              toolUseId: call.id,
+              content: 'ok',
+              isError: false,
+              startedAt: at(10),
+              completedAt: at(14),
+            },
+          ],
+        }),
+      ]
+    );
+
+    const requestEvidence = model.evidence.find((e) => e.type === 'assistant-output');
+    const toolEvidence = model.evidence.find((e) => e.type === 'tool-execution');
+    expect(model.endTime).toEqual(at(14));
+    expect(requestEvidence).toMatchObject({ startTime: at(0), endTime: at(10), durationMs: 10000 });
+    expect(toolEvidence).toMatchObject({ startTime: at(10), endTime: at(14), durationMs: 4000 });
+    expect(model.contextTrack[0]).toMatchObject({
+      startTime: at(0),
+      endTime: at(10),
+      startTokens: 1000,
+      endTokens: 1200,
+    });
+  });
+
+  it('detects human-wait for non-Claude ask-user tools via ToolKind', () => {
+    const codexAsk: ToolCall = {
+      id: 'codex-ask-1',
+      name: 'request_user_input',
+      platform: 'codex',
+      input: {},
+      isTask: false,
+    };
+    const model = buildSwimlane(
+      [],
+      [],
+      [
+        message('ask-call', 1, { toolCalls: [codexAsk] }),
+        message('ask-answer', 5, {
+          type: 'user',
+          isMeta: true,
+          sourceToolUseID: codexAsk.id,
+        }),
+      ]
+    );
+
+    expect(model.hitlMarks.map((m) => [m.toolUseId, m.type])).toEqual([
+      [codexAsk.id, 'ask'],
+      [codexAsk.id, 'answer'],
+    ]);
+    expect(model.evidence.find((e) => e.type === 'human-wait')).toMatchObject({
+      toolUseId: codexAsk.id,
+      startTime: at(1),
+      endTime: at(5),
+      durationMs: 4000,
+    });
+  });
+
+  it('treats structured parent-lane agentMessages as model submissions without inferring human wait', () => {
+    const model = buildSwimlane(
+      [],
+      [],
+      [
+        message('parent-a1', 0, { requestId: 'r1' }),
+        message('child-reply', 10, {
+          type: 'user',
+          parentUuid: 'parent-a1',
+          content: 'done',
+          agentMessages: [{ senderId: 'child-1', recipientId: 'root', content: 'done' }],
+        }),
+        message('parent-a2', 12, {
+          parentUuid: 'child-reply',
+          requestId: 'r2',
+          usage: { input_tokens: 50, output_tokens: 10 },
+        }),
+      ]
+    );
+
+    expect(model.evidence.filter((e) => e.type === 'human-wait')).toEqual([]);
+    expect(model.evidence.find((e) => e.type === 'model-response')).toMatchObject({
+      startTime: at(10),
+      endTime: at(12),
+      durationMs: 2000,
+    });
+  });
+
+  it('uses authoritative Process.parentProcessId to nest multi-level trees without heuristic drift', () => {
+    // Even if sibling-a has an unmatched spawn earlier than sibling-b, explicit
+    // parentProcessId keeps sibling-b at root while nesting grandchild under sibling-a.
+    const unmatchedSpawn: ToolCall = {
+      id: 'spawn-inside-a',
+      name: 'spawn_agent',
+      platform: 'codex',
+      input: {},
+      isTask: true,
+    };
+    const siblingA = process('child-a', 1, 10, {
+      parentProcessId: 'root-session',
+      messages: [message('a-spawn', 2, { isSidechain: true, toolCalls: [unmatchedSpawn] })],
+    });
+    const grandchild = process('grandchild-a1', 3, 6, {
+      parentProcessId: 'child-a',
+    });
+    const siblingB = process('child-b', 4, 8, {
+      parentProcessId: 'root-session',
+    });
+
+    const model = buildSwimlane([], [siblingA, grandchild, siblingB], [message('root-msg', 0)]);
+
+    expect(
+      model.childRows.map((row) => ({ id: row.id, parentRowId: row.parentRowId, depth: row.depth }))
+    ).toEqual([
+      { id: 'child-a', parentRowId: null, depth: 0 },
+      { id: 'grandchild-a1', parentRowId: 'child-a', depth: 1 },
+      { id: 'child-b', parentRowId: null, depth: 0 },
+    ]);
+  });
 });

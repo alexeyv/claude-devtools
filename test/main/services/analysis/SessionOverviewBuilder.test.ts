@@ -132,6 +132,22 @@ describe('buildSessionOverview - directory and timing', () => {
     expect(overview.durationMs).toBe(10_000);
   });
 
+  it('extends endedAt and durationMs to explicit message completedAt timestamps', () => {
+    const overview = buildSessionOverview(
+      [
+        message({
+          timestamp: new Date('2026-08-19T10:00:00.000Z'),
+          completedAt: new Date('2026-08-19T10:00:25.000Z'),
+        }),
+      ],
+      { platform: 'codex', sessionId: 'thread-1' }
+    );
+
+    expect(overview.startedAt).toBe('2026-08-19T10:00:00.000Z');
+    expect(overview.endedAt).toBe('2026-08-19T10:00:25.000Z');
+    expect(overview.durationMs).toBe(25_000);
+  });
+
   it('leaves timing undefined for an empty session', () => {
     const overview = buildSessionOverview([], { platform: 'codex', sessionId: 'thread-1' });
 

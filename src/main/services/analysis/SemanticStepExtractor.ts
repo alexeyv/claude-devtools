@@ -119,10 +119,14 @@ export function extractSemanticStepsFromAIChunk(chunk: AIChunk | EnhancedAIChunk
     // Note: isMeta can be true or null in JSONL, so check for toolResults presence directly
     if (msg.type === 'user' && msg.toolResults && msg.toolResults.length > 0) {
       for (const result of msg.toolResults) {
+        const resultTime =
+          result.completedAt && !isNaN(result.completedAt.getTime())
+            ? result.completedAt
+            : msg.timestamp;
         steps.push({
           id: result.toolUseId,
           type: 'tool_result',
-          startTime: new Date(msg.timestamp),
+          startTime: new Date(resultTime),
           durationMs: 0,
           content: {
             toolResultContent:

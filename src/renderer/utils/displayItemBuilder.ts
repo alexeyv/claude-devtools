@@ -11,7 +11,7 @@ import { estimateTokens, formatToolInput, formatToolResult, toDate } from './aiG
 import { extractSlashes, type PrecedingSlashInfo } from './slashCommandExtractor';
 import { linkToolCallsToResults } from './toolLinkingEngine';
 
-import type { ParsedMessage, Process, SemanticStep } from '../types/data';
+import type { AgentMessage, ParsedMessage, Process, SemanticStep } from '../types/data';
 import type { AIGroupDisplayItem, AIGroupLastOutput, LinkedToolItem } from '../types/groups';
 
 /**
@@ -92,6 +92,53 @@ function linkTeammateReplies(items: AIGroupDisplayItem[]): void {
  * @param precedingSlash - Optional slash info from the preceding UserGroup
  * @returns Flat array of display items
  */
+function extractRawUserText(msg: ParsedMessage): string {
+  if (typeof msg.content === 'string') return msg.content;
+  if (Array.isArray(msg.content)) {
+    return msg.content
+      .filter((b) => b.type === 'text')
+      .map((b) => b.text)
+      .join('');
+  }
+  return '';
+}
+
+function getStructuredAgentMessages(msg: ParsedMessage): AgentMessage[] {
+  if (msg.agentMessages && msg.agentMessages.length > 0) {
+    return msg.agentMessages;
+  }
+  const rawText = extractRawUserText(msg);
+  if (!rawText) return [];
+  return parseAllTeammateMessages(rawText).map((parsed) => ({
+    senderId: parsed.teammateId,
+    color: parsed.color,
+    summary: parsed.summary,
+    content: parsed.content,
+  }));
+}
+
+function toTeammateDisplayItem(
+  msg: ParsedMessage,
+  agentMessage: AgentMessage,
+  index: number,
+  timestamp: Date
+): AIGroupDisplayItem {
+  const summary =
+    agentMessage.summary ?? (agentMessage.recipientId ? `to ${agentMessage.recipientId}` : '');
+  return {
+    type: 'teammate_message',
+    teammateMessage: {
+      id: `${msg.uuid}-${agentMessage.senderId}-${index}`,
+      teammateId: agentMessage.senderId,
+      color: agentMessage.color ?? '',
+      summary,
+      content: agentMessage.content,
+      timestamp,
+      tokenCount: estimateTokens(agentMessage.content),
+    },
+  };
+}
+
 export function buildDisplayItems(
   steps: SemanticStep[],
   lastOutput: AIGroupLastOutput | null,
@@ -227,33 +274,14 @@ export function buildDisplayItems(
     }
   }
 
-  // Add teammate messages from responses (one user message may contain multiple blocks)
+  // Add inter-agent / teammate messages from responses
   if (responses) {
     for (const msg of responses) {
       if (msg.type !== 'user' || msg.isMeta) continue;
-      const rawText =
-        typeof msg.content === 'string'
-          ? msg.content
-          : Array.isArray(msg.content)
-            ? msg.content
-                .filter((b) => b.type === 'text')
-                .map((b) => b.text)
-                .join('')
-            : '';
-      const parsedBlocks = parseAllTeammateMessages(rawText);
-      for (const parsed of parsedBlocks) {
-        displayItems.push({
-          type: 'teammate_message',
-          teammateMessage: {
-            id: `${msg.uuid}-${parsed.teammateId}-${displayItems.length}`,
-            teammateId: parsed.teammateId,
-            color: parsed.color,
-            summary: parsed.summary,
-            content: parsed.content,
-            timestamp: toDate(msg.timestamp),
-            tokenCount: estimateTokens(parsed.content),
-          },
-        });
+      for (const agentMessage of getStructuredAgentMessages(msg)) {
+        displayItems.push(
+          toTeammateDisplayItem(msg, agentMessage, displayItems.length, toDate(msg.timestamp))
+        );
       }
     }
   }
@@ -394,36 +422,18 @@ export function buildDisplayItemsFromMessages(
       continue;
     }
 
-    // Check for teammate messages (non-meta user messages with <teammate-message> content)
-    // One user message may contain multiple <teammate-message> blocks
+    // Check for inter-agent / teammate messages (structured or legacy <teammate-message> XML)
     if (msg.type === 'user' && !msg.isMeta) {
-      const rawText =
-        typeof msg.content === 'string'
-          ? msg.content
-          : Array.isArray(msg.content)
-            ? msg.content
-                .filter((b) => b.type === 'text')
-                .map((b) => b.text)
-                .join('')
-            : '';
-      const parsedBlocks = parseAllTeammateMessages(rawText);
-      if (parsedBlocks.length > 0) {
-        for (const parsed of parsedBlocks) {
-          displayItems.push({
-            type: 'teammate_message',
-            teammateMessage: {
-              id: `${msg.uuid}-${parsed.teammateId}-${displayItems.length}`,
-              teammateId: parsed.teammateId,
-              color: parsed.color,
-              summary: parsed.summary,
-              content: parsed.content,
-              timestamp: msgTimestamp,
-              tokenCount: estimateTokens(parsed.content),
-            },
-          });
+      const agentBlocks = getStructuredAgentMessages(msg);
+      if (agentBlocks.length > 0) {
+        for (const agentMessage of agentBlocks) {
+          displayItems.push(
+            toTeammateDisplayItem(msg, agentMessage, displayItems.length, msgTimestamp)
+          );
         }
         continue;
       }
+      const rawText = extractRawUserText(msg);
       // Only treat as subagent input if there are NO tool_result blocks in this message
       const hasToolResults =
         Array.isArray(msg.content) && msg.content.some((b) => b.type === 'tool_result');

@@ -634,6 +634,10 @@ interface AdapterState {
   parentUuid: string | null;
   /** Index of the most recent assistant message, for usage attribution. */
   lastAssistantIndex: number | null;
+  /** Synthetic requestId shared across one contiguous assistant response group. */
+  currentRequestId?: string;
+  /** Monotonic counter for synthetic requestIds. */
+  requestSequence: number;
   /** Usage reported before any assistant message existed to carry it. */
   pendingUsage?: TokenUsage;
   /** Previous cumulative counter, for delta extraction. */
@@ -709,6 +713,29 @@ export function isErrorOutput(text: string): boolean {
   return /^(?:\w+ failed|Error):/.test(text);
 }
 
+/**
+ * Extract spawned child identity from a `spawn_agent` tool output so
+ * downstream subagent linking (`resultAgentIdentity`) can match it.
+ */
+function extractSpawnToolResult(text: string): Record<string, unknown> | undefined {
+  const trimmed = text.trim();
+  if (!trimmed.startsWith('{')) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+    const record = parsed as Record<string, unknown>;
+    const agentId =
+      typeof record.agent_id === 'string'
+        ? record.agent_id
+        : typeof record.task_name === 'string'
+          ? record.task_name
+          : undefined;
+    return agentId ? { ...record, agentId } : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export class CodexSessionAdapter {
   /**
    * Adapt the lines of one rollout file.
@@ -722,6 +749,7 @@ export class CodexSessionAdapter {
       messages: [],
       parentUuid: null,
       lastAssistantIndex: null,
+      requestSequence: 0,
       toolNamesByCallId: new Map(),
       seenText: new Set(),
       stats: {
@@ -959,6 +987,9 @@ export class CodexSessionAdapter {
           // model call (encrypted-only turn); add rather than overwrite.
           const target = state.messages[state.lastAssistantIndex];
           target.usage = mergeUsage(target.usage, usage);
+          // Close the current request group so later assistant entries never
+          // supersede this usage-bearing entry under requestId deduplication.
+          state.currentRequestId = undefined;
         } else {
           // Usage before any assistant message - carry it to the next one.
           state.pendingUsage = mergeUsage(state.pendingUsage, usage);
@@ -1167,11 +1198,14 @@ export class CodexSessionAdapter {
 
     state.stats.toolResults++;
 
-    // Shell renderers read structured stdout; give them something to show.
+    // Shell renderers read structured stdout; spawn outputs carry child identity.
+    const toolKind = toolName ? getToolKind(toolName, 'codex') : undefined;
     const toolUseResult =
-      toolName && getToolKind(toolName, 'codex') === 'shell'
+      toolKind === 'shell'
         ? { stdout: text, stderr: '', interrupted: false }
-        : undefined;
+        : toolKind === 'spawn-agent'
+          ? extractSpawnToolResult(text)
+          : undefined;
 
     this.pushMessage(state, {
       uuid: item.id ?? this.uuid(state, sequence, 'tool-out'),
@@ -1212,8 +1246,8 @@ export class CodexSessionAdapter {
   }
 
   /**
-   * Inter-agent traffic between Codex threads. Rendered through the existing
-   * teammate-message surface by emitting the shape that guard recognizes.
+   * Inter-agent traffic between Codex threads, emitted as structured
+   * `agentMessages` rather than synthetic Claude `<teammate-message>` XML.
    * The payload body is usually encrypted; only the routing header is visible.
    */
   private emitInterAgentMessage(
@@ -1235,16 +1269,20 @@ export class CodexSessionAdapter {
       .trim();
 
     const author = item.author ?? 'agent';
-    const summary = item.recipient ? `to ${item.recipient}` : '';
 
     this.pushMessage(state, {
       uuid: item.id ?? this.uuid(state, sequence, 'inter-agent'),
       type: 'user',
       role: 'user',
       timestamp,
-      content:
-        `<teammate-message teammate_id="${author}" color="" summary="${summary}">` +
-        `${visible}</teammate-message>`,
+      content: visible,
+      agentMessages: [
+        {
+          senderId: author,
+          recipientId: item.recipient,
+          content: visible,
+        },
+      ],
     });
   }
 
@@ -1281,6 +1319,14 @@ export class CodexSessionAdapter {
     state: AdapterState,
     partial: Pick<ParsedMessage, 'uuid' | 'type' | 'timestamp' | 'content'> & Partial<ParsedMessage>
   ): void {
+    let requestId = partial.requestId;
+    if (partial.type === 'assistant') {
+      state.currentRequestId ??= `codex-req-${++state.requestSequence}`;
+      requestId ??= state.currentRequestId;
+    } else {
+      state.currentRequestId = undefined;
+    }
+
     const message: ParsedMessage = {
       parentUuid: state.parentUuid,
       role: partial.role,
@@ -1293,6 +1339,7 @@ export class CodexSessionAdapter {
       toolCalls: extractToolCalls(partial.content, 'codex'),
       toolResults: extractToolResults(partial.content),
       ...partial,
+      requestId,
     };
 
     state.messages.push(message);
@@ -1303,6 +1350,9 @@ export class CodexSessionAdapter {
       if (state.pendingUsage) {
         message.usage = mergeUsage(message.usage, state.pendingUsage);
         state.pendingUsage = undefined;
+        // Close the request group so a subsequent assistant item cannot
+        // shadow this usage entry during requestId deduplication.
+        state.currentRequestId = undefined;
       }
     }
   }

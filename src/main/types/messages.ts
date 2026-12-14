@@ -54,6 +54,32 @@ export interface ToolResult {
   content: string | unknown[];
   /** Whether the tool execution errored */
   isError: boolean;
+  /** Explicit tool start time when recorded by the platform. */
+  startedAt?: Date;
+  /** Explicit tool completion time when recorded by the platform. */
+  completedAt?: Date;
+}
+
+/**
+ * Structured inter-agent message delivered in a turn (Claude `<teammate-message>`,
+ * Codex `agent_message`, or async subagent prompts/wakeups).
+ *
+ * Populated at parse/adapt time so downstream analysis and rendering do not
+ * depend on platform-specific XML envelopes.
+ */
+export interface AgentMessage {
+  /** Sender identity (teammate name, agent path/nickname, or conversation id). */
+  senderId: string;
+  /** Recipient identity when recorded by the platform. */
+  recipientId?: string;
+  /** Short subject/summary line when recorded. */
+  summary?: string;
+  /** Display color token (e.g. Claude team member color). */
+  color?: string;
+  /** Priority/urgency hint when recorded. */
+  priority?: string;
+  /** Message body text (may be empty when encrypted or omitted). */
+  content: string;
 }
 
 // =============================================================================
@@ -73,6 +99,11 @@ export interface ParsedMessage {
   type: MessageType;
   /** Message timestamp */
   timestamp: Date;
+  /**
+   * Explicit end timestamp when a single entry spans a known wall-clock
+   * interval (e.g. a non-streaming turn whose `timestamp` is request start).
+   */
+  completedAt?: Date;
   /** Message role if present */
   role?: string;
   /** Message content (string or content blocks) */
@@ -107,6 +138,8 @@ export interface ParsedMessage {
   toolUseResult?: ToolUseResultData;
   /** Whether this is a compact summary boundary message */
   isCompactSummary?: boolean;
+  /** Structured inter-agent messages delivered in this turn */
+  agentMessages?: AgentMessage[];
   /** API request ID for deduplicating streaming entries */
   requestId?: string;
 }
@@ -367,12 +400,14 @@ export function isParsedCompactMessage(msg: ParsedMessage): boolean {
 }
 
 /**
- * Detect teammate messages - messages from team member agents.
- * Format: <teammate-message teammate_id="name" ...>content</teammate-message>
+ * Detect inter-agent / teammate messages.
+ * Prefers structured `agentMessages` populated at parse/adapt time, falling
+ * back to Claude's `<teammate-message>` XML tag for unparsed fixtures.
  */
 const TEAMMATE_MESSAGE_REGEX = /^<teammate-message\s+teammate_id="([^"]+)"/;
 
 export function isParsedTeammateMessage(msg: ParsedMessage): boolean {
+  if (msg.agentMessages && msg.agentMessages.length > 0) return true;
   if (msg.type !== 'user' || msg.isMeta) return false;
   const content = msg.content;
   if (typeof content === 'string') return TEAMMATE_MESSAGE_REGEX.test(content.trim());

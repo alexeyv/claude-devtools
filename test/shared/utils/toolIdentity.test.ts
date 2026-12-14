@@ -11,6 +11,7 @@ import {
   getPlatformLabel,
   getToolDisplayName,
   getToolKind,
+  isAskUserToolName,
   isSpawnToolName,
   splitToolNamespace,
 } from '../../../src/shared/utils/toolIdentity';
@@ -22,6 +23,7 @@ describe('getToolKind', () => {
     ['Edit', 'file-edit'],
     ['Grep', 'search'],
     ['Task', 'spawn-agent'],
+    ['AskUserQuestion', 'ask-user'],
     ['TodoWrite', 'todo'],
     ['SendMessage', 'agent-comms'],
   ])('classifies the Claude tool %s as %s', (name, kind) => {
@@ -117,6 +119,20 @@ describe('isSpawnToolName', () => {
 
   it('defaults to Claude naming', () => {
     expect(isSpawnToolName('Task')).toBe(true);
+  });
+});
+
+describe('isAskUserToolName', () => {
+  it('recognizes the human-input tool of each platform', () => {
+    expect(isAskUserToolName('AskUserQuestion', 'claude')).toBe(true);
+    expect(isAskUserToolName('request_user_input', 'codex')).toBe(true);
+    expect(isAskUserToolName('request_user_input', 'claude')).toBe(false);
+    expect(isAskUserToolName('AskUserQuestion', 'codex')).toBe(false);
+    expect(isAskUserToolName('Read', 'claude')).toBe(false);
+  });
+
+  it('defaults to Claude naming', () => {
+    expect(isAskUserToolName('AskUserQuestion')).toBe(true);
   });
 });
 

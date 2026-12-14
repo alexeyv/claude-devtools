@@ -27,7 +27,7 @@ export type {
 } from '@shared/types';
 
 // Message types
-export type { ParsedMessage } from '@shared/types';
+export type { AgentMessage, ParsedMessage } from '@shared/types';
 
 // Chunk types
 export type {

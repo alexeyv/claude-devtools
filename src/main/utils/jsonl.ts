@@ -9,11 +9,13 @@
 
 import { isCommandOutputContent, sanitizeDisplayContent } from '@shared/utils/contentSanitizer';
 import { createLogger } from '@shared/utils/logger';
+import { parseAllTeammateMessages } from '@shared/utils/teammateMessageParser';
 import * as readline from 'readline';
 
 import { SessionContentFilter } from '../services/discovery/SessionContentFilter';
 import { LocalFileSystemProvider } from '../services/infrastructure/LocalFileSystemProvider';
 import {
+  type AgentMessage,
   type ChatHistoryEntry,
   type ContentBlock,
   EMPTY_METRICS,
@@ -166,6 +168,29 @@ function parseChatHistoryEntry(entry: ChatHistoryEntry): ParsedMessage | null {
   const toolCalls = extractToolCalls(content);
   const toolResultsList = extractToolResults(content);
 
+  // Extract structured inter-agent messages from Claude's `<teammate-message>` XML
+  let agentMessages: AgentMessage[] | undefined;
+  if (type === 'user' && !isMeta) {
+    const rawText =
+      typeof content === 'string'
+        ? content
+        : content
+            .filter(isTextContent)
+            .map((block) => block.text)
+            .join('');
+    if (rawText.includes('<teammate-message')) {
+      const parsedBlocks = parseAllTeammateMessages(rawText);
+      if (parsedBlocks.length > 0) {
+        agentMessages = parsedBlocks.map((block) => ({
+          senderId: block.teammateId,
+          color: block.color || undefined,
+          summary: block.summary || undefined,
+          content: block.content,
+        }));
+      }
+    }
+  }
+
   return {
     uuid: entry.uuid,
     parentUuid,
@@ -185,6 +210,7 @@ function parseChatHistoryEntry(entry: ChatHistoryEntry): ParsedMessage | null {
     isMeta,
     userType,
     isCompactSummary,
+    agentMessages,
     // Tool info
     toolCalls,
     toolResults: toolResultsList,
@@ -276,7 +302,13 @@ export function calculateMetrics(messages: ParsedMessage[]): SessionMetrics {
   const costUsd = 0;
 
   // Get timestamps for duration (loop instead of Math.min/max spread to avoid stack overflow on large sessions)
-  const timestamps = messages.map((m) => m.timestamp.getTime()).filter((t) => !isNaN(t));
+  const timestamps: number[] = [];
+  for (const m of messages) {
+    const start = m.timestamp.getTime();
+    if (!isNaN(start)) timestamps.push(start);
+    const completed = m.completedAt?.getTime();
+    if (completed !== undefined && !isNaN(completed)) timestamps.push(completed);
+  }
 
   let minTime = 0;
   let maxTime = 0;

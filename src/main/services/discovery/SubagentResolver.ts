@@ -162,6 +162,9 @@ export class SubagentResolver {
     const firstUserMessage = messages.find((m) => m.type === 'user');
     if (!firstUserMessage) return undefined;
 
+    const structuredSummary = firstUserMessage.agentMessages?.[0]?.summary;
+    if (structuredSummary) return structuredSummary;
+
     const text = typeof firstUserMessage.content === 'string' ? firstUserMessage.content : '';
     const match = /<teammate-message[^>]*\bsummary="([^"]+)"/.exec(text);
     return match?.[1];
@@ -175,7 +178,13 @@ export class SubagentResolver {
     endTime: Date;
     durationMs: number;
   } {
-    const timestamps = messages.map((m) => m.timestamp.getTime()).filter((t) => !isNaN(t));
+    const timestamps: number[] = [];
+    for (const m of messages) {
+      const start = m.timestamp.getTime();
+      if (!isNaN(start)) timestamps.push(start);
+      const completed = m.completedAt?.getTime();
+      if (completed !== undefined && !isNaN(completed)) timestamps.push(completed);
+    }
 
     if (timestamps.length === 0) {
       const now = new Date();

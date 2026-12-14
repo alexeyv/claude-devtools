@@ -75,4 +75,35 @@ describe('buildToolExecutions', () => {
     expect(executions).toHaveLength(1);
     expect(executions[0].result).toBeUndefined();
   });
+
+  it('prefers explicit startedAt and completedAt on ToolResult over message timestamps', () => {
+    const explicitStart = new Date('2026-08-16T10:00:15Z');
+    const explicitEnd = new Date('2026-08-16T10:00:18Z');
+    const messages = [
+      createMessage({
+        uuid: 'a1',
+        timestamp: new Date('2026-08-16T10:00:00Z'),
+        toolCalls: [toolCall('tool-a')],
+      }),
+      createMessage({
+        uuid: 'r1',
+        type: 'user',
+        isMeta: true,
+        timestamp: new Date('2026-08-16T10:00:20Z'),
+        sourceToolUseID: 'tool-a',
+        toolResults: [
+          {
+            ...toolResult('tool-a'),
+            startedAt: explicitStart,
+            completedAt: explicitEnd,
+          },
+        ],
+      }),
+    ];
+
+    const [execution] = buildToolExecutions(messages);
+    expect(execution.startTime).toEqual(explicitStart);
+    expect(execution.endTime).toEqual(explicitEnd);
+    expect(execution.durationMs).toBe(3000);
+  });
 });

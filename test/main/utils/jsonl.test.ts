@@ -124,6 +124,18 @@ describe('jsonl', () => {
       expect(result.durationMs).toBe(0); // min === max
     });
 
+    it('should include explicit completedAt in duration calculation', () => {
+      const messages = [
+        createMessage({
+          timestamp: new Date('2024-01-01T10:00:00Z'),
+          completedAt: new Date('2024-01-01T10:00:30Z'),
+        }),
+      ];
+
+      const result = calculateMetrics(messages);
+      expect(result.durationMs).toBe(30000);
+    });
+
     it('should handle undefined token values', () => {
       const messages = [
         createMessage({
@@ -152,6 +164,31 @@ describe('jsonl', () => {
       );
       expect(parsed).not.toBeNull();
       expect(Number.isNaN(parsed!.timestamp.getTime())).toBe(true);
+    });
+
+    it('should extract structured agentMessages from Claude <teammate-message> entries', () => {
+      const parsed = parseJsonlLine(
+        JSON.stringify({
+          type: 'user',
+          uuid: 'tm-1',
+          timestamp: '2026-08-19T10:00:00Z',
+          isMeta: false,
+          message: {
+            role: 'user',
+            content:
+              '<teammate-message teammate_id="researcher" color="blue" summary="Findings">Done reviewing.</teammate-message>',
+          },
+        })
+      );
+
+      expect(parsed?.agentMessages).toEqual([
+        {
+          senderId: 'researcher',
+          color: 'blue',
+          summary: 'Findings',
+          content: 'Done reviewing.',
+        },
+      ]);
     });
   });
 

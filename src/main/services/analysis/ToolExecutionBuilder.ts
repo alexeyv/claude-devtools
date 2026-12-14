@@ -46,12 +46,20 @@ export function buildToolExecutions(messages: ParsedMessage[]): ToolExecution[] 
   ): void => {
     matchedResultIds.add(result.toolUseId);
     matchedCallIds.add(callInfo.call.id);
+    const startTime =
+      result.startedAt && !isNaN(result.startedAt.getTime())
+        ? result.startedAt
+        : callInfo.startTime;
+    const endTime =
+      result.completedAt && !isNaN(result.completedAt.getTime())
+        ? result.completedAt
+        : msg.timestamp;
     executions.push({
       toolCall: callInfo.call,
       result,
-      startTime: callInfo.startTime,
-      endTime: msg.timestamp,
-      durationMs: elapsedMs(callInfo.startTime, msg.timestamp),
+      startTime,
+      endTime,
+      durationMs: elapsedMs(startTime, endTime),
     });
   };
 

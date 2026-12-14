@@ -48,11 +48,21 @@ export function linkToolCallsToResults(
   const skillInstructionsById = new Map<string, string>();
   // Platform that recorded each tool call, from the parsed message's tool calls.
   const platformByCallId = new Map<string, AgentPlatform>();
+  // Explicit tool timing recorded on tool results (when the platform provides them).
+  const toolTimingByCallId = new Map<string, { startedAt?: Date; completedAt?: Date }>();
 
   if (responses) {
     for (const msg of responses) {
       for (const call of msg.toolCalls ?? []) {
         if (call.platform) platformByCallId.set(call.id, call.platform);
+      }
+      for (const result of msg.toolResults ?? []) {
+        if (result.startedAt || result.completedAt) {
+          toolTimingByCallId.set(result.toolUseId, {
+            startedAt: result.startedAt ? toDate(result.startedAt) : undefined,
+            completedAt: result.completedAt ? toDate(result.completedAt) : undefined,
+          });
+        }
       }
       // Extract skill instructions
       if (msg.type === 'user' && msg.isMeta && msg.sourceToolUseID && Array.isArray(msg.content)) {
@@ -78,8 +88,17 @@ export function linkToolCallsToResults(
     const resultStep = resultStepsById.get(toolCallId);
 
     // Convert timestamps to proper Date objects (handles IPC serialization)
-    const callStartTime = toDate(callStep.startTime);
-    const resultStartTime = resultStep ? toDate(resultStep.startTime) : undefined;
+    const explicitTiming = toolTimingByCallId.get(toolCallId);
+    const callStartTime =
+      explicitTiming?.startedAt && !isNaN(explicitTiming.startedAt.getTime())
+        ? explicitTiming.startedAt
+        : toDate(callStep.startTime);
+    const resultStartTime =
+      explicitTiming?.completedAt && !isNaN(explicitTiming.completedAt.getTime())
+        ? explicitTiming.completedAt
+        : resultStep
+          ? toDate(resultStep.startTime)
+          : undefined;
 
     // Get skill instructions for Skill tool calls
     const skillInstructions =

@@ -46,6 +46,13 @@ export interface Process {
   isParallel: boolean;
   /** The tool_use ID of the Task call that spawned this */
   parentTaskId?: string;
+  /**
+   * Authoritative parent process ID when recorded by the platform (e.g.
+   * Codex `parent_thread_id` or a conversation tree DB). Undefined when the
+   * platform does not record explicit parentage; null or a non-child root ID
+   * marks a direct child of the root session.
+   */
+  parentProcessId?: string | null;
   /** Whether this subagent is still in progress */
   isOngoing?: boolean;
   /**

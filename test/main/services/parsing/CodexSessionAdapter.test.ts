@@ -21,7 +21,11 @@ import {
   threadIdFromRolloutFilename,
 } from '../../../../src/main/services/parsing/CodexSessionAdapter';
 import { classifyMessages } from '../../../../src/main/services/parsing/MessageClassifier';
-import { isParsedCompactMessage } from '../../../../src/main/types/messages';
+import {
+  isParsedCompactMessage,
+  isParsedTeammateMessage,
+  isParsedUserChunkMessage,
+} from '../../../../src/main/types/messages';
 import { calculateMetrics } from '../../../../src/main/utils/jsonl';
 
 // =============================================================================
@@ -333,7 +337,8 @@ describe('CodexSessionAdapter - tool calls', () => {
         envelope('response_item', {
           type: 'custom_tool_call_output',
           call_id: 'call-1',
-          output: 'Chunk ID: bff815\nWall time: 0.0000 seconds\nProcess exited with code 1\nOutput:\nboom',
+          output:
+            'Chunk ID: bff815\nWall time: 0.0000 seconds\nProcess exited with code 1\nOutput:\nboom',
         }),
       ].join('\n')
     );
@@ -444,7 +449,7 @@ describe('parseCodexToolInvocation', () => {
   it('reads quoted keys in a non-JSON object literal', () => {
     // Single-quoted values make this invalid JSON, so the scanner handles it.
     const parsed = parseCodexToolInvocation(
-      "await tools.exec_command({\"cmd\": 'ls -la', 'workdir': \"/tmp\", \"yield_time_ms\": 500});"
+      'await tools.exec_command({"cmd": \'ls -la\', \'workdir\': "/tmp", "yield_time_ms": 500});'
     );
 
     expect(parsed.args).toEqual({ cmd: 'ls -la', workdir: '/tmp', yield_time_ms: 500 });
@@ -471,12 +476,12 @@ describe('parseCodexToolInvocation', () => {
 
 describe('isErrorOutput', () => {
   it('reads the exit status from each Codex output header', () => {
-    expect(isErrorOutput('Chunk ID: a1\nWall time: 0 seconds\nProcess exited with code 0\nOutput:\n')).toBe(
-      false
-    );
-    expect(isErrorOutput('Chunk ID: a1\nWall time: 0 seconds\nProcess exited with code 127\nOutput:\n')).toBe(
-      true
-    );
+    expect(
+      isErrorOutput('Chunk ID: a1\nWall time: 0 seconds\nProcess exited with code 0\nOutput:\n')
+    ).toBe(false);
+    expect(
+      isErrorOutput('Chunk ID: a1\nWall time: 0 seconds\nProcess exited with code 127\nOutput:\n')
+    ).toBe(true);
     expect(isErrorOutput('Exit code: 0\nWall time: 0 seconds\nOutput:\nSuccess.')).toBe(false);
     expect(isErrorOutput('Exit code: 2\nWall time: 0 seconds\nOutput:\n')).toBe(true);
   });
@@ -490,9 +495,9 @@ describe('isErrorOutput', () => {
   });
 
   it('does not mistake exit codes mentioned in the output body for the status', () => {
-    expect(
-      isErrorOutput('Exit code: 0\nOutput:\n  if (exit_code != 0) {\n"exit_code":1\n')
-    ).toBe(false);
+    expect(isErrorOutput('Exit code: 0\nOutput:\n  if (exit_code != 0) {\n"exit_code":1\n')).toBe(
+      false
+    );
   });
 
   it('recognizes tool-level failure messages without an exit code', () => {
@@ -678,5 +683,122 @@ describe('CodexSessionAdapter - class entry point', () => {
     const { info } = adapter.adaptLines([userMessage('hi')], 'fallback-thread');
 
     expect(info.threadId).toBe('fallback-thread');
+  });
+});
+
+describe('CodexSessionAdapter - evolved multi-platform model', () => {
+  it('emits structured agentMessages for inter-agent traffic without synthetic XML', () => {
+    const { messages } = adaptCodexRollout(
+      [
+        sessionMeta(),
+        envelope('response_item', {
+          type: 'agent_message',
+          id: 'amsg-1',
+          author: '/root/worker',
+          recipient: '/root',
+          content: [{ type: 'input_text', text: 'Analysis complete.' }],
+        }),
+      ].join('\n')
+    );
+
+    expect(messages).toHaveLength(1);
+    const msg = messages[0];
+    expect(msg.content).toBe('Analysis complete.');
+    expect(msg.agentMessages).toEqual([
+      {
+        senderId: '/root/worker',
+        recipientId: '/root',
+        content: 'Analysis complete.',
+      },
+    ]);
+    expect(isParsedTeammateMessage(msg)).toBe(true);
+    expect(isParsedUserChunkMessage(msg)).toBe(false);
+    expect(classifyMessages(messages).map((entry) => entry.category)).toEqual(['ai']);
+  });
+
+  it('groups contiguous assistant items under one requestId and splits across turns', () => {
+    const { messages } = adaptCodexRollout(
+      [
+        sessionMeta(),
+        userMessage('go'),
+        envelope(
+          'response_item',
+          { type: 'reasoning', summary: [{ type: 'summary_text', text: 'plan' }] },
+          '2026-08-19T05:23:43.000Z'
+        ),
+        envelope(
+          'response_item',
+          {
+            type: 'function_call',
+            call_id: 'call-1',
+            name: 'exec_command',
+            arguments: JSON.stringify({ cmd: 'ls' }),
+          },
+          '2026-08-19T05:23:44.000Z'
+        ),
+        envelope(
+          'response_item',
+          { type: 'function_call_output', call_id: 'call-1', output: 'ok' },
+          '2026-08-19T05:23:45.000Z'
+        ),
+        envelope('event_msg', {
+          type: 'token_count',
+          info: { total_token_usage: { input_tokens: 100, output_tokens: 20, total_tokens: 120 } },
+        }),
+        envelope(
+          'response_item',
+          { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'done' }] },
+          '2026-08-19T05:23:46.000Z'
+        ),
+        envelope('event_msg', {
+          type: 'token_count',
+          info: { total_token_usage: { input_tokens: 250, output_tokens: 30, total_tokens: 280 } },
+        }),
+      ].join('\n')
+    );
+
+    const assistants = messages.filter((m) => m.type === 'assistant');
+    expect(assistants).toHaveLength(3);
+    expect(assistants[0].requestId).toBeDefined();
+    expect(assistants[0].requestId).toBe(assistants[1].requestId);
+    expect(assistants[2].requestId).not.toBe(assistants[0].requestId);
+    expect(calculateMetrics(messages).totalTokens).toBe(280);
+  });
+
+  it('extracts spawned child identity onto toolUseResult.agentId for spawn_agent outputs', () => {
+    const { messages } = adaptCodexRollout(
+      [
+        sessionMeta(),
+        envelope('response_item', {
+          type: 'function_call',
+          call_id: 'spawn-1',
+          name: 'spawn_agent',
+          arguments: JSON.stringify({ task_name: '/root/worker' }),
+        }),
+        envelope('response_item', {
+          type: 'function_call_output',
+          call_id: 'spawn-1',
+          output: JSON.stringify({ agent_id: 'child-thread-1', nickname: 'Euclid' }),
+        }),
+        envelope('response_item', {
+          type: 'function_call',
+          call_id: 'spawn-2',
+          name: 'spawn_agent',
+          arguments: JSON.stringify({ task_name: '/root/worker2' }),
+        }),
+        envelope('response_item', {
+          type: 'function_call_output',
+          call_id: 'spawn-2',
+          output: JSON.stringify({ task_name: '/root/worker2' }),
+        }),
+      ].join('\n')
+    );
+
+    const results = messages.filter((m) => m.type === 'user' && m.isMeta);
+    expect(results[0].toolUseResult).toMatchObject({
+      agentId: 'child-thread-1',
+      nickname: 'Euclid',
+    });
+    expect(results[1].toolUseResult).toMatchObject({ agentId: '/root/worker2' });
   });
 });

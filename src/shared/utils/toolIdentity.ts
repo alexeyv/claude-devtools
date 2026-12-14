@@ -36,6 +36,7 @@ export type ToolKind =
   | 'search'
   | 'spawn-agent'
   | 'agent-comms'
+  | 'ask-user'
   | 'todo'
   | 'web-search'
   | 'web-fetch'
@@ -59,6 +60,7 @@ const CLAUDE_TOOL_KINDS: Record<string, ToolKind> = {
   LSP: 'search',
   Task: 'spawn-agent',
   Agent: 'spawn-agent',
+  AskUserQuestion: 'ask-user',
   TodoWrite: 'todo',
   WebSearch: 'web-search',
   WebFetch: 'web-fetch',
@@ -96,6 +98,7 @@ const CODEX_TOOL_KINDS: Record<string, ToolKind> = {
   list_agents: 'agent-comms',
   close_agent: 'agent-comms',
   interrupt_agent: 'agent-comms',
+  request_user_input: 'ask-user',
   tool_search: 'search',
 };
 
@@ -160,4 +163,9 @@ export function getToolDisplayName(name: string): string {
 /** Whether a tool call spawns a child agent process. */
 export function isSpawnToolName(name: string, platform: AgentPlatform = 'claude'): boolean {
   return getToolKind(name, platform) === 'spawn-agent';
+}
+
+/** Whether a tool call pauses for explicit human input. */
+export function isAskUserToolName(name: string, platform: AgentPlatform = 'claude'): boolean {
+  return getToolKind(name, platform) === 'ask-user';
 }

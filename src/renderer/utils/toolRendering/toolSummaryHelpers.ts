@@ -82,6 +82,15 @@ function getSummaryByKind(
       return displayName;
     }
 
+    case 'ask-user': {
+      if (Array.isArray(input.questions) && input.questions.length > 0) {
+        const first = input.questions[0] as Record<string, unknown> | undefined;
+        const prompt = first?.header ?? first?.question;
+        if (typeof prompt === 'string' && prompt.length > 0) return truncate(prompt, 50);
+      }
+      return displayName;
+    }
+
     case 'mcp': {
       const query = input.query ?? input.path ?? input.name;
       if (typeof query === 'string') return truncate(query, 50);

@@ -180,4 +180,35 @@ describe('buildDisplayItems', () => {
       ).toEqual(['process-1', 'process-2', 'process-3']);
     }
   );
+
+  it('renders structured agentMessages without requiring <teammate-message> XML', () => {
+    const msg = makeMessage({
+      uuid: 'agent-msg-1',
+      type: 'user',
+      isMeta: false,
+      content: 'Finished investigating.',
+      agentMessages: [
+        {
+          senderId: '/root/worker',
+          recipientId: '/root',
+          content: 'Finished investigating.',
+        },
+      ],
+      timestamp: new Date('2025-01-01T00:00:05Z'),
+    });
+
+    const fromSteps = buildDisplayItems([], null, [], [msg]);
+    const fromMessages = buildDisplayItemsFromMessages([msg], []);
+
+    for (const items of [fromSteps, fromMessages]) {
+      const tmItems = items.filter((item) => item.type === 'teammate_message');
+      expect(tmItems).toHaveLength(1);
+      if (tmItems[0].type !== 'teammate_message') throw new Error('Expected teammate_message');
+      expect(tmItems[0].teammateMessage).toMatchObject({
+        teammateId: '/root/worker',
+        summary: 'to /root',
+        content: 'Finished investigating.',
+      });
+    }
+  });
 });

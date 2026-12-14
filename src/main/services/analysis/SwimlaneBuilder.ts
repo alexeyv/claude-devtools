@@ -17,6 +17,7 @@ import {
   type SwimlaneSegmentType,
 } from '@main/types';
 import { calculateMetrics, getTaskCalls } from '@main/utils/jsonl';
+import { isAskUserToolName } from '@shared/utils/toolIdentity';
 
 import { buildContextTrack } from './SwimlaneContextTrack';
 
@@ -99,6 +100,21 @@ function sortedMessages(messages: ParsedMessage[]): ParsedMessage[] {
     .map(({ message }) => message);
 }
 
+function collectMessageTimes(message: ParsedMessage, times: number[]): void {
+  const time = validTime(message.timestamp);
+  if (time !== undefined) times.push(time);
+  const completed = validTime(message.completedAt);
+  if (completed !== undefined && (time === undefined || completed >= time)) {
+    times.push(completed);
+  }
+  for (const result of message.toolResults) {
+    const started = validTime(result.startedAt);
+    if (started !== undefined) times.push(started);
+    const resultCompleted = validTime(result.completedAt);
+    if (resultCompleted !== undefined) times.push(resultCompleted);
+  }
+}
+
 function validProcessRange(process: Process): TimedRange | undefined {
   const times: number[] = [];
   const declaredStart = validTime(process.startTime);
@@ -106,8 +122,7 @@ function validProcessRange(process: Process): TimedRange | undefined {
   if (declaredStart !== undefined) times.push(declaredStart);
   if (declaredEnd !== undefined) times.push(declaredEnd);
   for (const message of process.messages) {
-    const time = validTime(message.timestamp);
-    if (time !== undefined) times.push(time);
+    collectMessageTimes(message, times);
   }
   return numericRange(times);
 }
@@ -150,7 +165,16 @@ function buildRequestRanges(
 
   return [...groups.entries()]
     .map(([, group]): RequestRange => {
-      const range = numericRange(group.map((message) => validTime(message.timestamp)!))!;
+      const timestamps: number[] = [];
+      for (const message of group) {
+        const start = validTime(message.timestamp)!;
+        timestamps.push(start);
+        const completed = validTime(message.completedAt);
+        if (completed !== undefined && completed >= start) {
+          timestamps.push(completed);
+        }
+      }
+      const range = numericRange(timestamps)!;
       const requestId = group[0].requestId!;
       const ordered = sortedMessages(group);
       const chunkId = group.map((message) => chunkByMessageId.get(message.uuid)).find(Boolean);
@@ -206,11 +230,11 @@ function toolUseIds(message: ParsedMessage): string[] {
   return [...ids];
 }
 
-function isSubmission(message: ParsedMessage, allowTeammateMessage = false): boolean {
+function isSubmission(message: ParsedMessage): boolean {
   return (
     message.type === 'user' &&
     (isParsedUserChunkMessage(message) ||
-      (allowTeammateMessage && isParsedTeammateMessage(message)) ||
+      isParsedTeammateMessage(message) ||
       toolUseIds(message).length > 0)
   );
 }
@@ -218,8 +242,7 @@ function isSubmission(message: ParsedMessage, allowTeammateMessage = false): boo
 function buildModelResponseRanges(
   messages: ParsedMessage[],
   requestRanges: RequestRange[],
-  namespace = '',
-  allowTeammateSubmission = false
+  namespace = ''
 ): EvidenceRange[] {
   const messageById = new Map(messages.map((message) => [message.uuid, message]));
   const ranges: EvidenceRange[] = [];
@@ -230,11 +253,13 @@ function buildModelResponseRanges(
     const submission = firstAssistant?.parentUuid
       ? messageById.get(firstAssistant.parentUuid)
       : undefined;
-    const start = submission ? validTime(submission.timestamp) : undefined;
+    const start = submission
+      ? (validTime(submission.completedAt) ?? validTime(submission.timestamp))
+      : undefined;
     if (
       !firstAssistant ||
       !submission ||
-      !isSubmission(submission, allowTeammateSubmission) ||
+      !isSubmission(submission) ||
       start === undefined ||
       start > request.start
     ) {
@@ -308,13 +333,19 @@ function buildToolAndHumanRanges(
       const result = resultsByToolId
         .get(call.id)
         ?.find(({ index }) => index >= messageIndex)?.message;
-      const resultTime = result ? validTime(result.timestamp) : undefined;
-      const isAsk = call.name === 'AskUserQuestion';
+      const matchedToolResult = result?.toolResults.find(
+        (candidate) => candidate.toolUseId === call.id
+      );
+      const toolStart = validTime(matchedToolResult?.startedAt) ?? start;
+      const resultTime =
+        validTime(matchedToolResult?.completedAt) ??
+        (result ? validTime(result.timestamp) : undefined);
+      const isAsk = isAskUserToolName(call.name, call.platform);
       if (isAsk) {
         marks.push({
           id: namespacedId(namespace, `human-wait-${call.id}-start`),
           type: 'ask',
-          timestamp: new Date(start),
+          timestamp: new Date(toolStart),
           source: 'explicit-ask',
           toolUseId: call.id,
         });
@@ -325,8 +356,8 @@ function buildToolAndHumanRanges(
       ranges.push({
         id,
         type: isAsk ? 'human-wait' : 'tool-execution',
-        start,
-        end: Math.max(start, end),
+        start: toolStart,
+        end: Math.max(toolStart, end),
         toolUseId: call.id,
         startMessageId: message.uuid,
         endMessageId: result?.uuid,
@@ -464,6 +495,37 @@ function childMatchesIdentity(child: LogicalChild, identity: string): boolean {
 }
 
 function assignChildParents(children: LogicalChild[], rootMessages: ParsedMessage[]): void {
+  const childIdByProcessId = new Map<string, string>();
+  for (const child of children) {
+    childIdByProcessId.set(child.id, child.id);
+    for (const process of child.processes) {
+      childIdByProcessId.set(process.id, child.id);
+    }
+  }
+
+  // Pass 0: Authoritative parent pointers recorded by the platform.
+  for (const child of children) {
+    const explicitParent =
+      child.primaryProcess.parentProcessId !== undefined
+        ? child.primaryProcess.parentProcessId
+        : child.processes.find((process) => process.parentProcessId !== undefined)?.parentProcessId;
+    if (explicitParent === undefined) continue;
+    if (explicitParent === null) {
+      child.parentId = null;
+      child.hasIdentityOwner = true;
+      continue;
+    }
+    const parentChildId = childIdByProcessId.get(explicitParent);
+    if (parentChildId && parentChildId !== child.id) {
+      child.parentId = parentChildId;
+      child.hasIdentityOwner = true;
+    } else if (parentChildId !== child.id) {
+      // Explicit parent outside the child set (e.g. the root session ID).
+      child.parentId = null;
+      child.hasIdentityOwner = true;
+    }
+  }
+
   const owners = [
     {
       id: null as string | null,
@@ -613,8 +675,7 @@ function buildChildRows(
         const modelResponseRanges = buildModelResponseRanges(
           process.messages,
           requestRanges,
-          namespace,
-          true
+          namespace
         );
         const toolAndHuman = buildToolAndHumanRanges(process.messages, namespace, false);
         const evidenceRanges = clipEvidenceRanges(
@@ -700,16 +761,23 @@ function linkedChildRanges(
       seenSpawnIds.add(call.id);
       const result = resultsByToolId.get(call.id)?.find((candidate) => {
         const resultIndex = messageIndexById.get(candidate.uuid) ?? -1;
-        const resultTime = validTime(candidate.timestamp);
-        return resultIndex >= callIndex && resultTime !== undefined && resultTime >= start;
+        const matchedToolResult = candidate.toolResults.find((tr) => tr.toolUseId === call.id);
+        const spawnStart = validTime(matchedToolResult?.startedAt) ?? start;
+        const resultTime =
+          validTime(matchedToolResult?.completedAt) ?? validTime(candidate.timestamp);
+        return resultIndex >= callIndex && resultTime !== undefined && resultTime >= spawnStart;
       });
-      const end = result ? validTime(result.timestamp) : undefined;
+      const matchedToolResult = result?.toolResults.find((tr) => tr.toolUseId === call.id);
+      const spawnStart = validTime(matchedToolResult?.startedAt) ?? start;
+      const end =
+        validTime(matchedToolResult?.completedAt) ??
+        (result ? validTime(result.timestamp) : undefined);
       if (!result || end === undefined) continue;
       const owner = processByMessageId.get(message.uuid);
       if (message.isSidechain && !owner) continue;
       matchedSpawns.push({
         id: call.id,
-        start,
+        start: spawnStart,
         end,
         ownerId: owner?.id ?? null,
         identity: resultAgentIdentity(result),
@@ -1053,8 +1121,7 @@ export function buildSwimlane(
     .filter((range): range is TimedRange => range !== undefined);
   const timestampCandidates: number[] = [];
   for (const message of mainMessages) {
-    const time = validTime(message.timestamp);
-    if (time !== undefined) timestampCandidates.push(time);
+    collectMessageTimes(message, timestampCandidates);
   }
   for (const range of processRanges) timestampCandidates.push(range.start, range.end);
   const axisRange = numericRange(timestampCandidates);
